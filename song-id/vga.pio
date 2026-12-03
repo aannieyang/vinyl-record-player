@@ -1,0 +1,25 @@
+; Pixel output for VGA 640x480 @ 60 Hz. Sync comes from PWM (see vga.c),
+; the same way as the vga-test solid-green test.
+;
+; clkdiv 1 at 126 MHz: 5 cycles per pixel. Y preloaded with 479.
+; Only the middle 480 columns are stored (the cover area); the 80-pixel bars on
+; either side are always black.
+; For each visible line the CPU's line interrupt forces IRQ 1 right after HSYNC
+; falls; the SM then waits for HSYNC to rise (start of the 48-pixel back porch),
+; waits 640 cycles (48 back porch + 80 bar = 128 pixels), and shifts out 480 pixels.
+; Autopull 32, shift right: each 32-bit word is 8 pixels, 4 bits each,
+; lowest nibble first. Bits 0-2 = R, G, B; bit 3 is ignored.
+.program vga_rgb
+.wrap_target
+    set pins, 0             ; black outside the visible area
+    wait 1 irq 1            ; this line is visible
+    wait 1 pin 0 [31]       ; HSYNC high (IN base = HSYNC pin); ~2 sync + 32
+    set x, 31 [7]           ; 8
+delay:
+    jmp x-- delay [17]      ; 32 * 18 = 576
+    mov x, y [21]           ; 22     total ~640 cycles = 128 pixels
+pixel:
+    out pins, 3 [2]         ; 3
+    out null, 1             ; 1
+    jmp x-- pixel           ; 1  = 5 cycles = 1 pixel
+.wrap

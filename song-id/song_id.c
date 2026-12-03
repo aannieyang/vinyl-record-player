@@ -6,12 +6,16 @@
 // the sound level and, on request, records CLIP_SECONDS of 16 kHz mono audio. Core 0 runs Wi-Fi, decides when
 // to identify (music started after a gap, periodic recheck, or 'i' over USB),
 // uploads the clip as a WAV to api.audd.io and prints the result over USB.
+// On a new song it fetches the album cover from Apple (the artwork AudD
+// returns, else an iTunes Search lookup) and shows it on a VGA monitor.
 //
 // Wiring (Adafruit ICS-43434 -> Pico 2 W; INMP441 names in brackets):
 //   3V        -> 3V3  (pin 36)    GND        -> GND (pin 38)
 //   BCLK [SCK]-> GP10 (pin 14)    LRCL [WS]  -> GP11 (pin 15)
 //   DOUT [SD] -> GP12 (pin 16)    SEL  [L/R] -> GND (left channel)
 // Identify button: GP14 (pin 19) -> pushbutton -> GND (pin 18). Internal pull-up.
+// VGA: GP16-18 -> R, G, B (each through ~270-330 ohm), GP19 -> HSYNC, GP20 -> VSYNC,
+//      GND -> VGA pins 5, 6, 7, 8 and 10 (see vga.c).
 #include <math.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -29,8 +33,12 @@
 #include "mbedtls/platform_time.h"
 #include "mbedtls/ssl.h"
 
+#include "anim.h"
+#include "apple_root_ca.h"
 #include "audd_root_ca.h"
+#include "cover.h"
 #include "inmp441.pio.h"
+#include "vga.h"
 
 // ---- Configuration (credentials come from CMake: see secrets.cmake.example)
 #ifndef WIFI_SSID
@@ -65,11 +73,41 @@
 #define RETRY_ERROR_MS       30000
 #define RECHECK_MS           (3 * 60 * 1000)  // re-identify in case a gap was missed
 #define HTTP_TIMEOUT_MS      45000
+#define SYS_CLOCK_KHZ        126000   // VGA needs 126 MHz: 5 x 25.2 MHz pixel clock
+#define ANIM_FRAME_MS        100      // idle animation: ~10 frames/s
+#define COVER_CLEAR_MS       30000    // this long without music: clear the cover
 
 _Static_assert(MIC_WS_PIN == MIC_SCK_PIN + 1, "WS must follow SCK for PIO side-set");
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "needs lock-free word atomics");
 
 #define AUDD_HOST "api.audd.io"
+
+// ---- Screen while waiting ---------------------------------------------------
+
+static bool cover_on_screen;             // false: the idle animation runs
+static char cover_url[384];              // URL of the cover on screen
+static anim_mode_t anim_mode = ANIM_IDLE;
+static _Atomic float level_db;           // defined with the audio code below
+
+// sleep_ms() that keeps the animation going while no cover is showing.
+// Every wait on core 0 goes through here.
+static void wait_ms(uint32_t ms) {
+    static uint32_t next_frame;
+    absolute_time_t until = make_timeout_time_ms(ms);
+    while (!time_reached(until)) {
+        uint32_t now = to_ms_since_boot(get_absolute_time());
+        if (!cover_on_screen && (int32_t)(now - next_frame) >= 0) {
+            next_frame = now + ANIM_FRAME_MS;
+            // Loudness for the listening ripples: 0 at the music threshold, 1 at +30 dB.
+            float loud = (atomic_load(&level_db) - MUSIC_THRESHOLD_DB) / 30.0f;
+            loud = loud < 0.0f ? 0.0f : loud > 1.0f ? 1.0f : loud;
+            anim_frame(now, anim_mode, loud);
+        }
+        int64_t left = absolute_time_diff_us(get_absolute_time(), until) / 1000;
+        if (left > 5) left = 5;
+        if (left > 0) sleep_ms((uint32_t)left);
+    }
+}
 
 // ---- Audio capture (core 1) ----------------------------------------------
 
@@ -81,7 +119,7 @@ static _Atomic bool capture_request;   // core 0 -> core 1
 static _Atomic bool capture_done;      // core 1 -> core 0
 static _Atomic float capture_gain;     // 24-bit -> 16-bit scale, chosen by core 0
 static _Atomic uint32_t capture_clips; // samples that saturated
-static _Atomic float level_db = -150.0f; // RMS of the last 100 ms
+static _Atomic float level_db = -150.0f; // RMS of the last 100 ms (declared above)
 static _Atomic int32_t peak_1s;        // peak |sample| (24-bit) over ~1 s
 
 static inline int32_t decode_left(uint32_t raw) {
@@ -196,8 +234,9 @@ static void record_clip(void) {
     atomic_store(&capture_done, false);
     atomic_store(&capture_request, true);
     printf("Listening for %d s...\n", CLIP_SECONDS);
+    anim_mode = ANIM_LISTEN;
     while (!atomic_load(&capture_done))
-        sleep_ms(20);
+        wait_ms(20);
     uint32_t clips = atomic_load(&capture_clips);
     if (clips)
         printf("  (%lu samples clipped)\n", (unsigned long)clips);
@@ -272,7 +311,7 @@ static bool resolve(const char *host, ip_addr_t *out) {
     if (e != ERR_INPROGRESS) return false;
     absolute_time_t until = make_timeout_time_ms(10000);
     while (r.state == 0 && !time_reached(until))
-        sleep_ms(10);
+        wait_ms(10);
     if (r.state != 1) return false;
     *out = r.addr;
     return true;
@@ -314,7 +353,7 @@ static void connectivity_check(const char *host) {
     cyw43_arch_lwip_end();
     absolute_time_t until = make_timeout_time_ms(5000);
     while (probe_state == 0 && !time_reached(until))
-        sleep_ms(10);
+        wait_ms(10);
     if (probe_state == 0) {                        // timed out: close it ourselves
         cyw43_arch_lwip_begin();
         if (probe_state == 0) { altcp_abort(pcb); }
@@ -323,24 +362,29 @@ static void connectivity_check(const char *host) {
     printf("TCP connect %s\n", probe_state == 1 ? "OK" : "FAILED");
 }
 
-// ---- HTTPS upload to AudD --------------------------------------------------
+// ---- HTTPS ---------------------------------------------------------------
 
 #define BOUNDARY "----picosongid7f3a9c"
+#define MAX_SEGS 6
 
+// One request at a time: the request is sent from a list of segments, and the
+// whole response (headers + body) is collected in buf.
 typedef struct {
     struct altcp_pcb *pcb;
-    const uint8_t *seg[6];
-    size_t seg_len[6];
+    const uint8_t *seg[MAX_SEGS];
+    size_t seg_len[MAX_SEGS];
     int nseg, cur;
     size_t off;
-    char resp[3072];
-    size_t resp_len;
+    char *buf;
+    size_t cap, len;
+    bool overflow;
     volatile bool done;
     volatile err_t err;
 } http_t;
 
 static http_t http;
 static struct altcp_tls_config *tls_config;
+static char resp[8192];                   // AudD (with Apple Music data) and iTunes Search responses
 
 static void http_finish(http_t *h, err_t err) {
     if (h->pcb) {
@@ -388,11 +432,12 @@ static err_t http_recv(void *arg, struct altcp_pcb *pcb, struct pbuf *p, err_t e
         return ERR_OK;
     }
     if (err == ERR_OK) {
-        size_t room = sizeof(h->resp) - 1 - h->resp_len;
+        size_t room = h->cap - 1 - h->len;
         size_t n = p->tot_len < room ? p->tot_len : room;
-        pbuf_copy_partial(p, h->resp + h->resp_len, (u16_t)n, 0);
-        h->resp_len += n;
-        h->resp[h->resp_len] = '\0';
+        if (n < p->tot_len) h->overflow = true;
+        pbuf_copy_partial(p, h->buf + h->len, (u16_t)n, 0);
+        h->len += n;
+        h->buf[h->len] = '\0';
     }
     altcp_recved(pcb, p->tot_len);
     pbuf_free(p);
@@ -413,12 +458,95 @@ static void http_err(void *arg, err_t err) {
     h->done = true;
 }
 
+// Send the request in h->seg[] to host:443 and collect the response in buf.
+// The caller fills h->seg/seg_len/nseg first.
+static bool https_exchange(const char *host, char *buf, size_t cap) {
+    http_t *h = &http;
+    ip_addr_t ip;
+    if (!resolve(host, &ip)) { printf("DNS lookup of %s failed\n", host); return false; }
+
+    h->cur = 0; h->off = 0;
+    h->buf = buf; h->cap = cap; h->len = 0; h->overflow = false;
+    h->done = false; h->err = ERR_OK;
+    buf[0] = '\0';
+
+    cyw43_arch_lwip_begin();
+    h->pcb = altcp_tls_new(tls_config, IP_GET_TYPE(&ip));
+    if (!h->pcb) { cyw43_arch_lwip_end(); printf("TLS: out of memory\n"); return false; }
+    mbedtls_ssl_set_hostname(altcp_tls_context(h->pcb), host);  // SNI + name check
+    altcp_arg(h->pcb, h);
+    altcp_recv(h->pcb, http_recv);
+    altcp_sent(h->pcb, http_sent);
+    altcp_err(h->pcb, http_err);
+    err_t e = altcp_connect(h->pcb, &ip, 443, http_connected);
+    if (e != ERR_OK) http_finish(h, e);
+    cyw43_arch_lwip_end();
+
+    absolute_time_t until = make_timeout_time_ms(HTTP_TIMEOUT_MS);
+    while (!h->done && !time_reached(until)) {
+        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, (to_ms_since_boot(get_absolute_time()) / 150) & 1);
+        wait_ms(10);
+    }
+    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
+    cyw43_arch_lwip_begin();
+    if (!h->done) http_finish(h, ERR_TIMEOUT);
+    cyw43_arch_lwip_end();
+
+    if (h->err != ERR_OK) {
+        printf("HTTPS request to %s failed (%s)%s\n", host,
+               h->err == ERR_TIMEOUT ? "timed out" : lwip_strerr(h->err),
+               h->cur == 0 ? ": TLS handshake or certificate check failed?" : "");
+        return false;
+    }
+    if (h->overflow) {
+        printf("Response from %s too large (over %u bytes)\n", host, (unsigned)cap);
+        return false;
+    }
+    return true;
+}
+
+// The body of the HTTP response in buf, or NULL unless the status is 200.
+static const char *http_body(const char *buf, size_t len, size_t *body_len) {
+    if (strncmp(buf, "HTTP/1.", 7) || strncmp(buf + 8, " 200", 4)) {
+        const char *eol = strchr(buf, '\r');
+        printf("HTTP error: %.*s\n", eol ? (int)(eol - buf) : 40, buf);
+        return NULL;
+    }
+    const char *body = strstr(buf, "\r\n\r\n");
+    if (!body) return NULL;
+    body += 4;
+    *body_len = len - (size_t)(body - buf);
+    return body;
+}
+
+// GET an https:// URL (HTTP/1.0: no chunked encoding). Returns the body.
+static const char *https_get(const char *url, char *buf, size_t cap, size_t *body_len) {
+    static char host[64], req[512];
+    if (strncmp(url, "https://", 8)) { printf("Not an https URL: %s\n", url); return NULL; }
+    const char *h = url + 8, *path = strchr(h, '/');
+    if (!path || (size_t)(path - h) >= sizeof host) { printf("Bad URL: %s\n", url); return NULL; }
+    memcpy(host, h, path - h);
+    host[path - h] = '\0';
+    int n = snprintf(req, sizeof req,
+        "GET %s HTTP/1.0\r\n"
+        "Host: %s\r\n"
+        "User-Agent: pico-song-id/1.0\r\n"
+        "Connection: close\r\n\r\n", path, host);
+    if (n >= (int)sizeof req) { printf("URL too long\n"); return NULL; }
+
+    http.seg[0] = (const uint8_t *)req; http.seg_len[0] = n;
+    http.nseg = 1;
+    if (!https_exchange(host, buf, cap)) return NULL;
+    return http_body(buf, http.len, body_len);
+}
+
 static void put_le32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
 static void put_le16(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
 
-// POST the clip to AudD. Returns true with the JSON body in http.resp.
+// POST the clip to AudD. Returns true with the response in resp. Asks for the
+// Apple Music match too, for its album artwork.
 static bool audd_identify(void) {
-    static char headers[384], pre[384];
+    static char headers[384], pre[512];
     static const char post[] = "\r\n--" BOUNDARY "--\r\n";
     static uint8_t wav[44];
     const uint32_t data_bytes = CLIP_SAMPLES * 2;
@@ -434,6 +562,9 @@ static bool audd_identify(void) {
         "Content-Disposition: form-data; name=\"api_token\"\r\n\r\n"
         "%s\r\n"
         "--" BOUNDARY "\r\n"
+        "Content-Disposition: form-data; name=\"return\"\r\n\r\n"
+        "apple_music\r\n"
+        "--" BOUNDARY "\r\n"
         "Content-Disposition: form-data; name=\"file\"; filename=\"clip.wav\"\r\n"
         "Content-Type: audio/wav\r\n\r\n", AUDD_API_TOKEN);
     size_t body_len = pre_len + sizeof wav + data_bytes + (sizeof post - 1);
@@ -445,11 +576,7 @@ static bool audd_identify(void) {
         "Content-Length: %u\r\n"
         "Connection: close\r\n\r\n", (unsigned)body_len);
 
-    ip_addr_t ip;
-    if (!resolve(AUDD_HOST, &ip)) { printf("DNS lookup of " AUDD_HOST " failed\n"); return false; }
-
     http_t *h = &http;
-    memset(h, 0, sizeof *h);
     h->seg[0] = (const uint8_t *)headers; h->seg_len[0] = hdr_len;
     h->seg[1] = (const uint8_t *)pre;     h->seg_len[1] = pre_len;
     h->seg[2] = wav;                      h->seg_len[2] = sizeof wav;
@@ -457,35 +584,8 @@ static bool audd_identify(void) {
     h->seg[4] = (const uint8_t *)post;    h->seg_len[4] = sizeof post - 1;
     h->nseg = 5;
 
-    cyw43_arch_lwip_begin();
-    h->pcb = altcp_tls_new(tls_config, IP_GET_TYPE(&ip));
-    if (!h->pcb) { cyw43_arch_lwip_end(); printf("TLS: out of memory\n"); return false; }
-    mbedtls_ssl_set_hostname(altcp_tls_context(h->pcb), AUDD_HOST);  // SNI + name check
-    altcp_arg(h->pcb, h);
-    altcp_recv(h->pcb, http_recv);
-    altcp_sent(h->pcb, http_sent);
-    altcp_err(h->pcb, http_err);
-    err_t e = altcp_connect(h->pcb, &ip, 443, http_connected);
-    if (e != ERR_OK) http_finish(h, e);
-    cyw43_arch_lwip_end();
-
     printf("Uploading %u KB to AudD...\n", (unsigned)(body_len / 1024));
-    absolute_time_t until = make_timeout_time_ms(HTTP_TIMEOUT_MS);
-    while (!h->done && !time_reached(until)) {
-        cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, (to_ms_since_boot(get_absolute_time()) / 150) & 1);
-        sleep_ms(10);
-    }
-    cyw43_arch_gpio_put(CYW43_WL_GPIO_LED_PIN, 0);
-    cyw43_arch_lwip_begin();
-    if (!h->done) http_finish(h, ERR_TIMEOUT);
-    cyw43_arch_lwip_end();
-
-    if (h->err != ERR_OK) {
-        printf("HTTPS request failed (lwIP error %d)%s\n", h->err,
-               h->cur == 0 ? ": TLS handshake or certificate check failed?" : "");
-        return false;
-    }
-    return true;
+    return https_exchange(AUDD_HOST, resp, sizeof resp);
 }
 
 // ---- Tiny JSON helpers (AudD's flat response) ------------------------------
@@ -536,19 +636,98 @@ static bool json_str(const char *from, const char *key, char *out, size_t cap) {
     return true;
 }
 
+// ---- Album art -------------------------------------------------------------
+
+// Replace the first `from` in s with `to`, in place.
+static bool str_replace(char *s, size_t cap, const char *from, const char *to) {
+    char *p = strstr(s, from);
+    if (!p) return false;
+    size_t fl = strlen(from), tl = strlen(to), rest = strlen(p + fl);
+    if ((size_t)(p - s) + tl + rest + 1 > cap) return false;
+    memmove(p + tl, p + fl, rest + 1);
+    memcpy(p, to, tl);
+    return true;
+}
+
+#define ART_SIZE_STR "480x480"           // = COVER_SIZE: Apple scales to order
+
+// AudD's apple_music.artwork.url is a template: .../{w}x{h}bb.jpg
+static bool apple_artwork_url(const char *body, char *out, size_t cap) {
+    const char *am = strstr(body, "\"apple_music\":{");
+    const char *aw = am ? strstr(am, "\"artwork\":{") : NULL;
+    if (!aw || !json_str(aw, "url", out, cap)) { out[0] = '\0'; return false; }
+    if (!str_replace(out, cap, "{w}x{h}", ART_SIZE_STR)) { out[0] = '\0'; return false; }
+    return true;
+}
+
+// Append s to out, percent-encoding anything but letters and digits.
+static void url_encode(char *out, size_t cap, const char *s) {
+    size_t n = strlen(out);
+    for (; *s && n + 4 < cap; ++s) {
+        unsigned char c = *s;
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
+            out[n++] = c;
+        else
+            n += snprintf(out + n, cap - n, "%%%02X", c);
+    }
+    out[n] = '\0';
+}
+
+// Fallback when AudD has no Apple Music match: iTunes Search for the album.
+static bool itunes_artwork_url(const char *artist, const char *album, char *out, size_t cap) {
+    static char url[400];
+    snprintf(url, sizeof url, "https://itunes.apple.com/search?entity=album&limit=1&term=");
+    url_encode(url, sizeof url, artist);
+    url_encode(url, sizeof url, " ");
+    url_encode(url, sizeof url, album);
+    printf("Looking up album art on iTunes...\n");
+    size_t len;
+    const char *body = https_get(url, resp, sizeof resp, &len);
+    out[0] = '\0';
+    if (!body || !json_str(body, "artworkUrl100", out, cap)) return false;
+    if (!str_replace(out, cap, "100x100", ART_SIZE_STR)) { out[0] = '\0'; return false; }
+    return true;
+}
+
+// Download the JPEG into the clip buffer (free until the next recording) and
+// draw it; the end of the clip buffer is the decoder's scratch RAM.
+static void show_cover(const char *url) {
+    if (cover_on_screen && !strcmp(url, cover_url)) { printf("Same album art as before.\n"); return; }
+    printf("Downloading album art...\n");
+    size_t len;
+    const size_t dl_cap = (sizeof clip - COVER_WORK_BYTES) & ~(size_t)3;
+    const char *jpeg = https_get(url, (char *)clip, dl_cap, &len);
+    if (!jpeg) return;
+    printf("  %u KB\n", (unsigned)(len / 1024));
+    cover_on_screen = cover_show((const uint8_t *)jpeg, len, (uint8_t *)clip + dl_cap);
+    if (cover_on_screen)
+        snprintf(cover_url, sizeof cover_url, "%s", url);
+    else
+        cover_url[0] = '\0';                      // idle animation takes over again
+}
+
+// Back to the waiting animation, and forget the song so its cover comes back
+// if it plays again.
+static char last_title[128], last_artist[128];
+static void clear_cover(void) {
+    cover_on_screen = false;
+    cover_url[0] = '\0';
+    last_title[0] = last_artist[0] = '\0';
+}
+
 typedef enum { ID_MATCH, ID_NO_MATCH, ID_ERROR } id_result_t;
 
-static char last_title[128], last_artist[128];
-
-static id_result_t identify_now(void) {
+// One identification: record, upload, print, and fetch the cover on a new song.
+static id_result_t identify_steps(void) {
     record_clip();
+    anim_mode = ANIM_IDENTIFY;
     if (!wifi_up() && !wifi_connect())
         return ID_ERROR;
     if (!audd_identify())
         return ID_ERROR;
 
-    const char *body = strstr(http.resp, "\r\n\r\n");
-    body = body ? body + 4 : http.resp;
+    const char *body = strstr(resp, "\r\n\r\n");
+    body = body ? body + 4 : resp;
     if (!strstr(body, "\"status\":\"success\"")) {
         char msg[160] = "";
         json_str(body, "error_message", msg, sizeof msg);
@@ -574,17 +753,31 @@ static id_result_t identify_now(void) {
         printf("==============================================\n\n");
         strcpy(last_title, title);
         strcpy(last_artist, artist);
+
+        char art[384] = "";
+        if (!apple_artwork_url(body, art, sizeof art))   // before resp is reused
+            itunes_artwork_url(artist, album[0] ? album : title, art, sizeof art);
+        if (art[0]) show_cover(art);
+        else printf("No album art found.\n");
     } else {
         printf("Still playing: %s - %s\n", artist, title);
     }
     return ID_MATCH;
 }
 
+static id_result_t identify_now(void) {
+    id_result_t r = identify_steps();
+    anim_mode = ANIM_IDLE;
+    return r;
+}
+
 // ---- Main ----------------------------------------------------------------
 
 int main(void) {
+    set_sys_clock_khz(SYS_CLOCK_KHZ, true);        // before anything derives clocks from it
+    vga_init();                                    // black screen until the first cover
     stdio_init_all();
-    sleep_ms(2000);                                // time to open the serial monitor
+    wait_ms(2000);                                 // time to open the serial monitor
     printf("\npico song-id: I2S mic + AudD\n");
 
     if (cyw43_arch_init()) panic("cyw43 init failed");
@@ -596,14 +789,14 @@ int main(void) {
 
     if (!WIFI_SSID[0]) {
         printf("WIFI_SSID is not set. Copy secrets.cmake.example to secrets.cmake and rebuild.\n");
-        while (true) sleep_ms(1000);
+        while (true) wait_ms(1000);
     }
     if (!wifi_connect())
         printf("Could not join Wi-Fi; will retry before each identification.\n");
     else
         connectivity_check(CONNECTIVITY_TEST_HOST);
 
-    static const char root_ca[] = AUDD_ROOT_CA;
+    static const char root_ca[] = AUDD_ROOT_CA APPLE_ROOT_CA;  // AudD + Apple (art)
     tls_config = altcp_tls_create_config_client((const u8_t *)root_ca, sizeof root_ca);
     if (!tls_config) panic("TLS config failed");
     if (!strcmp(AUDD_API_TOKEN, "test"))
@@ -617,7 +810,7 @@ int main(void) {
     const uint32_t tick = 100;
 
     while (true) {
-        sleep_ms(tick);
+        wait_ms(tick);
         uint32_t now = to_ms_since_boot(get_absolute_time());
         float db = atomic_load(&level_db);
         bool music = db > MUSIC_THRESHOLD_DB;
@@ -629,6 +822,10 @@ int main(void) {
             retry_at = 0;
             printf("(gap detected)\n");
         }
+        if (quiet_ms >= COVER_CLEAR_MS && cover_on_screen) {
+            clear_cover();
+            printf("(no music for %d s: cover cleared)\n", COVER_CLEAR_MS / 1000);
+        }
 
         int c = getchar_timeout_us(0);
         if (c == 'l') show_level = !show_level;
@@ -636,7 +833,10 @@ int main(void) {
             printf("level %6.1f dBFS %s\n", db, music ? "(music)" : "");
 
         bool force = c == 'i' || atomic_exchange(&button_pressed, false);
-        if (force) printf("Identify requested.\n");
+        if (force) {
+            printf("Identify requested.\n");
+            if (c != 'i') clear_cover();           // button: clear the screen, then identify
+        }
         bool due = music_ms >= MUSIC_START_MS && now >= retry_at &&
                    (need_id || now - last_id >= RECHECK_MS);
         if (!force && !due) continue;

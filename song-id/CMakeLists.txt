@@ -31,7 +31,7 @@ if (NOT DEFINED WIFI_SSID OR WIFI_SSID STREQUAL "")
     message(WARNING "WIFI_SSID not set: the firmware will only print a reminder. See secrets.cmake.example.")
 endif()
 
-add_executable(song-id song_id.c)
+add_executable(song-id song_id.c vga.c cover.c anim.c tjpgd/tjpgd.c)
 pico_set_program_name(song-id "song-id")
 pico_set_program_version(song-id "0.1")
 
@@ -39,6 +39,7 @@ pico_enable_stdio_usb(song-id 1)
 pico_enable_stdio_uart(song-id 0)
 
 pico_generate_pio_header(song-id ${CMAKE_CURRENT_LIST_DIR}/inmp441.pio)
+pico_generate_pio_header(song-id ${CMAKE_CURRENT_LIST_DIR}/vga.pio)
 
 target_include_directories(song-id PRIVATE ${CMAKE_CURRENT_LIST_DIR})  # lwipopts.h, mbedtls_config.h
 
@@ -53,6 +54,9 @@ target_link_libraries(song-id
     pico_multicore
     hardware_pio
     hardware_clocks
+    hardware_dma
+    hardware_irq
+    hardware_pwm
     pico_cyw43_arch_lwip_threadsafe_background
     pico_lwip_mbedtls
     pico_mbedtls

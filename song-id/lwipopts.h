@@ -32,8 +32,11 @@
 #define LWIP_CHKSUM_ALGORITHM       3
 
 #define TCP_MSS                     1460
-// altcp_tls requires TCP_WND >= MBEDTLS_SSL_IN_CONTENT_LEN (16384).
-#define TCP_WND                     16384
+// altcp_tls only reopens the window once a whole TLS record is decrypted, so
+// the window must hold one full record: 16384 bytes of data plus ~30 bytes of
+// header and tag. Exactly 16384 deadlocks on servers that send full-size
+// records (the album art download). One record + 2 segments of slack:
+#define TCP_WND                     (16384 + 2 * TCP_MSS)
 #define TCP_SND_BUF                 (8 * TCP_MSS)
 #define TCP_SND_QUEUELEN            ((4 * (TCP_SND_BUF) + (TCP_MSS - 1)) / (TCP_MSS))
 
