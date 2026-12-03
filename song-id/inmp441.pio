@@ -1,0 +1,34 @@
+; I2S MASTER receiver for an I2S MEMS microphone (ICS-43434 or INMP441:
+; both send 24-bit I2S in 32-bit slots and tri-state outside their slot).
+; The Pico drives BCK (side-set bit 0) and WS/LRCK (side-set bit 1) on two
+; consecutive pins and reads SD. Two PIO cycles per BCK period, 32 BCKs per
+; slot, so PIO clock = 128 * fs (fs = 32 kHz -> BCK 2.048 MHz).
+;
+; Sampling: every IN executes on a falling BCK edge. The RP2350 input
+; synchronizer delays the sample by 2 clk_sys cycles, so IN captures the bit
+; the mic held through the preceding rising edge, before it changes.
+;
+; Each slot pushes exactly one 32-bit word (autopush at 32), left then right.
+; The program must start at offset 0 (the left-slot WS edge) to keep words
+; aligned. Left word layout:
+;   bit31  = last bit of the right slot (unused)
+;   bit30  = I2S delay bit (unused)
+;   bit29..6 = signed 24-bit sample, MSB first
+;   bit5..0  = SD tri-stated (pulled down)
+; If the RX FIFO fills, autopush stalls the program, which also stops the
+; clocks: no slot is torn, so alignment survives.
+.program inmp441_rx
+.side_set 2
+
+.wrap_target
+    in pins, 1      side 0b00   ; falling BCK, WS -> 0: left slot begins
+    set x, 30       side 0b01
+left_bits:
+    in pins, 1      side 0b00
+    jmp x-- left_bits    side 0b01
+    in pins, 1      side 0b10   ; falling BCK, WS -> 1: right slot begins
+    set x, 30       side 0b11
+right_bits:
+    in pins, 1      side 0b10
+    jmp x-- right_bits   side 0b11
+.wrap
