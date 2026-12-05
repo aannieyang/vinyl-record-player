@@ -50,6 +50,7 @@ target_link_libraries(recordplayercode
     hardware_pwm
     hardware_clocks
     hardware_sync
+    hardware_i2c
 )
 
 # Add the standard include files to the build
