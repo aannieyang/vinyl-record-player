@@ -14,27 +14,27 @@ only for the log.
 |--------------------|---------|-----------------------|
 | 3V                 | VDD     | 3V3(OUT) (pin 36)     |
 | GND                | GND     | GND (pin 38)          |
-| BCLK               | SCK     | GP10 (pin 14)         |
-| LRCL               | WS      | GP11 (pin 15)         |
-| DOUT               | SD      | GP12 (pin 16)         |
+| BCLK               | SCK     | GP6 (pin 9)           |
+| LRCL               | WS      | GP8 (pin 11)          |
+| DOUT               | SD      | GP7 (pin 10)          |
 | SEL                | L/R     | GND (left channel)    |
 
 Wire by the label printed next to each pin: the rows above are not in the
-board's physical pin order. LRCL must be on GP11, right after BCLK on GP10
-(the PIO drives them as a pair).
+board's physical pin order. BCLK and LRCL use GP6 and GP8; GP7 between them
+stays an input for DOUT.
 
-**Identify button:** a momentary pushbutton between GP14 (pin 19) and GND
+**Identify button:** a momentary pushbutton between GP12 (pin 16) and GND
 (pin 18). No resistor needed: the firmware enables the internal pull-up.
 
 **VGA monitor** (same Pico):
 
 | Pico 2 W        | VGA connector                      |
 |-----------------|------------------------------------|
-| GP16 (pin 21)   | pin 1 red, through 270-330 ohm     |
-| GP17 (pin 22)   | pin 2 green, through 270-330 ohm   |
-| GP18 (pin 24)   | pin 3 blue, through 270-330 ohm    |
-| GP19 (pin 25)   | pin 13 HSYNC                       |
-| GP20 (pin 26)   | pin 14 VSYNC                       |
+| GP13 (pin 17)   | pin 1 red, through 270-330 ohm     |
+| GP14 (pin 19)   | pin 2 green, through 270-330 ohm   |
+| GP15 (pin 20)   | pin 3 blue, through 270-330 ohm    |
+| GP16 (pin 21)   | pin 13 HSYNC                       |
+| GP18 (pin 24)   | pin 14 VSYNC                       |
 | GND             | pins 5, 6, 7, 8 and 10             |
 
 Pins 6-8 are the red/green/blue returns: with only pin 5 grounded, single

@@ -1,5 +1,4 @@
-; Pixel output for VGA 640x480 @ 60 Hz. Sync comes from PWM (see vga.c),
-; the same way as the vga-test solid-green test.
+; Pixel output for VGA 640x480 @ 60 Hz. Sync comes from PWM (see vga.c).
 ;
 ; clkdiv 1 at 126 MHz: 5 cycles per pixel. Y preloaded with 479.
 ; Only the middle 480 columns are stored (the cover area); the 80-pixel bars on

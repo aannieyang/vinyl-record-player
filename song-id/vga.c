@@ -19,7 +19,7 @@
 
 #include "vga.pio.h"
 
-#define RGB_PIN   16              // red; green = 17, blue = 18
+#define RGB_PIN   13              // red; green = 14, blue = 15
 #define HSYNC_PIN 19
 #define VSYNC_PIN 20
 

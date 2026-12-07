@@ -11,10 +11,10 @@
 //
 // Wiring (Adafruit ICS-43434 -> Pico 2 W; INMP441 names in brackets):
 //   3V        -> 3V3  (pin 36)    GND        -> GND (pin 38)
-//   BCLK [SCK]-> GP10 (pin 14)    LRCL [WS]  -> GP11 (pin 15)
-//   DOUT [SD] -> GP12 (pin 16)    SEL  [L/R] -> GND (left channel)
-// Identify button: GP14 (pin 19) -> pushbutton -> GND (pin 18). Internal pull-up.
-// VGA: GP16-18 -> R, G, B (each through ~270-330 ohm), GP19 -> HSYNC, GP20 -> VSYNC,
+//   BCLK [SCK]-> GP6  (pin 9)     LRCL [WS]  -> GP8  (pin 11)
+//   DOUT [SD] -> GP7  (pin 10)    SEL  [L/R] -> GND (left channel)
+// Identify button: GP12 (pin 16) -> pushbutton -> GND (pin 18). Internal pull-up.
+// VGA: GP13/14/15 (pins 17/19/20) -> R, G, B (each through ~270-330 ohm), GP16 (pin 21) -> HSYNC, GP18 (pin 24) -> VSYNC,
 //      GND -> VGA pins 5, 6, 7, 8 and 10 (see vga.c).
 #include <math.h>
 #include <stdatomic.h>
@@ -54,10 +54,10 @@
 #define CONNECTIVITY_TEST_HOST "www.duke.edu"
 #endif
 
-#define MIC_SCK_PIN      10       // BCK; WS must be the next pin (side-set pair)
-#define MIC_WS_PIN       11
-#define MIC_SD_PIN       12
-#define BUTTON_PIN       14       // to GND through a pushbutton; press = identify now
+#define MIC_SCK_PIN      6        // BCLK: physical pin 9; side-set base
+#define MIC_WS_PIN       8        // LRCL: physical pin 11
+#define MIC_SD_PIN       7        // DOUT: physical pin 10; remains an input
+#define BUTTON_PIN       12       // physical pin 16 -> pushbutton -> GND
 #define BUTTON_DEBOUNCE_MS 250
 #define MIC_RATE         32000    // I2S frame rate: BCK = 64 * MIC_RATE = 2.048 MHz
 #define SAMPLE_RATE      16000    // after 2:1 decimation; what gets uploaded
@@ -77,7 +77,7 @@
 #define ANIM_FRAME_MS        100      // idle animation: ~10 frames/s
 #define COVER_CLEAR_MS       30000    // this long without music: clear the cover
 
-_Static_assert(MIC_WS_PIN == MIC_SCK_PIN + 1, "WS must follow SCK for PIO side-set");
+_Static_assert(MIC_WS_PIN == MIC_SCK_PIN + 2, "WS must be two GPIOs after SCK for PIO side-set");
 _Static_assert(ATOMIC_INT_LOCK_FREE == 2, "needs lock-free word atomics");
 
 #define AUDD_HOST "api.audd.io"
@@ -211,7 +211,8 @@ static void mic_init(void) {
     pio_gpio_init(mic_pio, MIC_WS_PIN);
     pio_gpio_init(mic_pio, MIC_SD_PIN);
     gpio_pull_down(MIC_SD_PIN);                    // SD tri-states outside its slot
-    pio_sm_set_consecutive_pindirs(mic_pio, mic_sm, MIC_SCK_PIN, 2, true);
+    pio_sm_set_consecutive_pindirs(mic_pio, mic_sm, MIC_SCK_PIN, 1, true);
+    pio_sm_set_consecutive_pindirs(mic_pio, mic_sm, MIC_WS_PIN, 1, true);
     pio_sm_set_consecutive_pindirs(mic_pio, mic_sm, MIC_SD_PIN, 1, false);
 
     pio_sm_config c = inmp441_rx_program_get_default_config(offset);
