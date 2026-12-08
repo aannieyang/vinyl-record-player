@@ -3,9 +3,8 @@
 //
 // Core 1 clocks the mic continuously at 32 kHz (the ICS-43434's
 // high-performance mode needs 23-51.6 kHz), filters down to 16 kHz, tracks
-// the sound level and, on request, records CLIP_SECONDS of 16 kHz mono audio. Core 0 runs Wi-Fi, decides when
-// to identify (music started after a gap, periodic recheck, or 'i' over USB),
-// uploads the clip as a WAV to api.audd.io and prints the result over USB.
+// the sound level and, on request, records CLIP_SECONDS of 16 kHz mono audio. Core 0 runs Wi-Fi and, when
+// the button is pressed (or 'i' typed over USB), uploads the clip as a WAV to api.audd.io and prints the result over USB.
 // On a new song it fetches the album cover from Apple (the artwork AudD
 // returns, else an iTunes Search lookup) and shows it on a VGA monitor.
 //
@@ -67,11 +66,6 @@
 
 #define WIFI_MAX_RETRY       5
 #define MUSIC_THRESHOLD_DB  (-65.0f)  // RMS dBFS (24-bit full scale) counted as "music"
-#define MUSIC_START_MS       1500     // music must last this long before identifying
-#define GAP_MS               2500     // quiet this long = gap between tracks
-#define RETRY_NO_MATCH_MS    20000
-#define RETRY_ERROR_MS       30000
-#define RECHECK_MS           (3 * 60 * 1000)  // re-identify in case a gap was missed
 #define HTTP_TIMEOUT_MS      45000
 #define SYS_CLOCK_KHZ        126000   // VGA needs 126 MHz: 5 x 25.2 MHz pixel clock
 #define ANIM_FRAME_MS        100      // idle animation: ~10 frames/s
@@ -716,16 +710,14 @@ static void clear_cover(void) {
     last_title[0] = last_artist[0] = '\0';
 }
 
-typedef enum { ID_MATCH, ID_NO_MATCH, ID_ERROR } id_result_t;
-
 // One identification: record, upload, print, and fetch the cover on a new song.
-static id_result_t identify_steps(void) {
+static void identify_steps(void) {
     record_clip();
     anim_mode = ANIM_IDENTIFY;
     if (!wifi_up() && !wifi_connect())
-        return ID_ERROR;
+        return;
     if (!audd_identify())
-        return ID_ERROR;
+        return;
 
     const char *body = strstr(resp, "\r\n\r\n");
     body = body ? body + 4 : resp;
@@ -733,11 +725,11 @@ static id_result_t identify_steps(void) {
         char msg[160] = "";
         json_str(body, "error_message", msg, sizeof msg);
         printf("AudD error: %s\n", msg[0] ? msg : body);
-        return ID_ERROR;
+        return;
     }
     if (strstr(body, "\"result\":null")) {
         printf("No match.\n");
-        return ID_NO_MATCH;
+        return;
     }
     char title[128] = "", artist[128] = "", album[128] = "", link[96] = "";
     json_str(body, "title", title, sizeof title);
@@ -763,13 +755,11 @@ static id_result_t identify_steps(void) {
     } else {
         printf("Still playing: %s - %s\n", artist, title);
     }
-    return ID_MATCH;
 }
 
-static id_result_t identify_now(void) {
-    id_result_t r = identify_steps();
+static void identify_now(void) {
+    identify_steps();
     anim_mode = ANIM_IDLE;
-    return r;
 }
 
 // ---- Main ----------------------------------------------------------------
@@ -806,8 +796,8 @@ int main(void) {
     button_init();
     printf("Button on GP14 or key i = identify now, l = toggle level meter\n");
 
-    bool need_id = true, show_level = false;
-    uint32_t music_ms = 0, quiet_ms = 0, last_id = 0, retry_at = 0;
+    bool show_level = false;
+    uint32_t quiet_ms = 0;
     const uint32_t tick = 100;
 
     while (true) {
@@ -816,13 +806,7 @@ int main(void) {
         float db = atomic_load(&level_db);
         bool music = db > MUSIC_THRESHOLD_DB;
 
-        if (music) { music_ms += tick; quiet_ms = 0; }
-        else       { quiet_ms += tick; music_ms = 0; }
-        if (quiet_ms >= GAP_MS && !need_id) {
-            need_id = true;                        // gap: the next track is new
-            retry_at = 0;
-            printf("(gap detected)\n");
-        }
+        quiet_ms = music ? 0 : quiet_ms + tick;
         if (quiet_ms >= COVER_CLEAR_MS && cover_on_screen) {
             clear_cover();
             printf("(no music for %d s: cover cleared)\n", COVER_CLEAR_MS / 1000);
@@ -833,21 +817,11 @@ int main(void) {
         if (show_level && now % 1000 < tick)
             printf("level %6.1f dBFS %s\n", db, music ? "(music)" : "");
 
-        bool force = c == 'i' || atomic_exchange(&button_pressed, false);
-        if (force) {
-            printf("Identify requested.\n");
-            if (c != 'i') clear_cover();           // button: clear the screen, then identify
-        }
-        bool due = music_ms >= MUSIC_START_MS && now >= retry_at &&
-                   (need_id || now - last_id >= RECHECK_MS);
-        if (!force && !due) continue;
+        if (c != 'i' && !atomic_exchange(&button_pressed, false)) continue;
 
-        id_result_t r = identify_now();
-        now = to_ms_since_boot(get_absolute_time());
-        if (r == ID_MATCH) { need_id = false; last_id = now; retry_at = 0; }
-        else retry_at = now + (r == ID_NO_MATCH ? RETRY_NO_MATCH_MS : RETRY_ERROR_MS);
-        if (r != ID_MATCH && !need_id) last_id = now;  // failed recheck: wait a full period
-        music_ms = 0;
+        printf("Identify requested.\n");
+        if (c != 'i') clear_cover();               // button: clear the screen, then identify
+        identify_now();
         atomic_store(&button_pressed, false);      // ignore presses made while busy
     }
 }

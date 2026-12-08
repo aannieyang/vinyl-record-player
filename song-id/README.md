@@ -67,7 +67,6 @@ cover there; the 80-pixel bars at the sides are always black.
 | No cover, listening (7 s recording) | Plasma speeds up; rings ripple out from the center, stronger the louder the music |
 | No cover, identifying (AudD upload, art lookup and download) | Slow plasma with a white scan line sweeping down |
 | Song identified | Its album cover, drawn top to bottom as it decodes |
-| Cover up, automatic re-identify | Cover stays; it changes only if the song turned out different (and the album art differs) |
 | Cover up, no music for 30 s | Cover cleared, back to the waiting animation |
 
 **Button (GP14):** clears the cover, then identifies right away, so the
@@ -81,15 +80,12 @@ lookup, cover download).
 If identification fails or no album art is found, the screen keeps whatever it
 showed (animation or the previous cover); the serial log says why.
 
-## How it decides when to identify
+## When it identifies
 
-- Music (level above `MUSIC_THRESHOLD_DB`) for 1.5 s after boot or after a
-  2.5 s gap between tracks → record 7 s at 16 kHz → upload → print.
-- No match: retry in 20 s. Network/API error: retry in 30 s.
-- Rechecks every 3 minutes while music plays, in case a gap was missed; prints
-  only when the song changes. Each identification is one AudD request.
-- No music for 30 s clears the cover and forgets the song, so its cover comes
-  back if it plays again.
+- Only on request: the button or key `i` → record 7 s at 16 kHz → upload →
+  print. Each identification is one AudD request.
+- No music (level below `MUSIC_THRESHOLD_DB`) for 30 s clears the cover and
+  forgets the song, so its cover comes back if it plays again.
 
 Use `l` to see the level: tune `MUSIC_THRESHOLD_DB` in `song_id.c` so quiet room
 noise reads below it and music above it.
