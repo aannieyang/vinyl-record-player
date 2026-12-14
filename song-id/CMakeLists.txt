@@ -31,7 +31,7 @@ if (NOT DEFINED WIFI_SSID OR WIFI_SSID STREQUAL "")
     message(WARNING "WIFI_SSID not set: the firmware will only print a reminder. See secrets.cmake.example.")
 endif()
 
-add_executable(song-id song_id.c vga.c cover.c anim.c tjpgd/tjpgd.c)
+add_executable(song-id song_id.c wow.c vga.c cover.c anim.c tjpgd/tjpgd.c)
 pico_set_program_name(song-id "song-id")
 pico_set_program_version(song-id "0.1")
 

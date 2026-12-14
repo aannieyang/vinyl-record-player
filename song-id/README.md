@@ -82,13 +82,25 @@ showed (animation or the previous cover); the serial log says why.
 
 ## When it identifies
 
-- Only on request: the button or key `i` → record 7 s at 16 kHz → upload →
-  print. Each identification is one AudD request.
+- Only on request: the button or key `i` → record 7 s at 16 kHz → upload with
+  speed corrections until AudD finds a match → print. **One press can use up to
+  16 AudD requests**; it stops at the first match or error.
+- If nothing louder than `MUSIC_THRESHOLD_DB` is heard, nothing is uploaded.
 - No music (level below `MUSIC_THRESHOLD_DB`) for 30 s clears the cover and
   forgets the song, so its cover comes back if it plays again.
 
 Use `l` to see the level: tune `MUSIC_THRESHOLD_DB` in `song_id.c` so quiet room
 noise reads below it and music above it.
+
+## Speed correction
+
+AudD does not recognize music whose speed wobbles, and the platter speeds up and
+slows down by about 0.75 % once per turn, on top of a small average error. The
+firmware undoes this while uploading (`wow.c`). It cannot know the average error
+or where in the turn a clip starts, so it tries 2 average speeds x 8 starting
+points. The settings (`WOBBLE_PCT`, `TURN_SAMPLES`, `SPEED_TRIES_PCT`,
+`PHASE_TRIES_DEG` in `song_id.c`) were measured on this player at 45 RPM; for
+33 1/3 RPM records change `TURN_SAMPLES`.
 
 ## Album cover
 

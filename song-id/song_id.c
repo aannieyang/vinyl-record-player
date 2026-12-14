@@ -38,6 +38,7 @@
 #include "cover.h"
 #include "inmp441.pio.h"
 #include "vga.h"
+#include "wow.h"
 
 // ---- Configuration (credentials come from CMake: see secrets.cmake.example)
 #ifndef WIFI_SSID
@@ -63,6 +64,15 @@
 #define FIR_TAPS         31       // decimation low-pass, odd length
 #define CLIP_SECONDS     7
 #define CLIP_SAMPLES     (SAMPLE_RATE * CLIP_SECONDS)
+
+// Speed correction. AudD only matches music played at a steady, correct speed, but
+// the platter wobbles once per turn and its average speed is a little off. Both the
+// average and the place in the turn where a clip starts are unknown, so each clip is
+// uploaded with every combination below until AudD finds a match.
+#define WOBBLE_PCT       0.75f                          // measured: 0.7-0.8 %
+#define TURN_SAMPLES     (SAMPLE_RATE * 60.0f / 45.0f)  // one turn at 45 RPM
+static const float SPEED_TRIES_PCT[] = {-0.8f, 0.7f};
+static const float PHASE_TRIES_DEG[] = {0, 180, 90, 270, 45, 225, 135, 315};
 
 #define WIFI_MAX_RETRY       5
 #define MUSIC_THRESHOLD_DB  (-65.0f)  // RMS dBFS (24-bit full scale) counted as "music"
@@ -220,7 +230,8 @@ static void mic_init(void) {
 }
 
 // Record one clip, scaled so recent peaks land ~6 dB below 16-bit full scale.
-static void record_clip(void) {
+// Returns false if it stayed below the music threshold throughout.
+static bool record_clip(void) {
     int32_t p = atomic_load(&peak_1s);
     float gain = p > 0 ? 16384.0f / (float)p : 1.0f;
     if (gain > 1.0f) gain = 1.0f;                  // at most 24-bit LSB = 16-bit LSB
@@ -230,11 +241,15 @@ static void record_clip(void) {
     atomic_store(&capture_request, true);
     printf("Listening for %d s...\n", CLIP_SECONDS);
     anim_mode = ANIM_LISTEN;
-    while (!atomic_load(&capture_done))
+    bool music = false;
+    while (!atomic_load(&capture_done)) {
         wait_ms(20);
+        if (atomic_load(&level_db) > MUSIC_THRESHOLD_DB) music = true;
+    }
     uint32_t clips = atomic_load(&capture_clips);
     if (clips)
         printf("  (%lu samples clipped)\n", (unsigned long)clips);
+    return music;
 }
 
 // mbedTLS clock (MBEDTLS_PLATFORM_MS_TIME_ALT): milliseconds since boot.
@@ -361,12 +376,13 @@ static void connectivity_check(const char *host) {
 
 #define BOUNDARY "----picosongid7f3a9c"
 #define MAX_SEGS 6
+#define WRITE_MAX 1024
 
 // One request at a time: the request is sent from a list of segments, and the
 // whole response (headers + body) is collected in buf.
 typedef struct {
     struct altcp_pcb *pcb;
-    const uint8_t *seg[MAX_SEGS];
+    const uint8_t *seg[MAX_SEGS];         // NULL = the speed-corrected clip, made as it is sent
     size_t seg_len[MAX_SEGS];
     int nseg, cur;
     size_t off;
@@ -395,17 +411,33 @@ static void http_finish(http_t *h, err_t err) {
     h->done = true;
 }
 
+// The speed-corrected clip is too big to store next to the original, so it is
+// made one block at a time. Returns the bytes at off; *n = bytes left in the block.
+static wow_t correction;
+
+static const uint8_t *corrected_bytes(size_t off, size_t seg_len, size_t *n) {
+    static int16_t block[WRITE_MAX / 2];
+    size_t start = off - off % sizeof block, len = seg_len - start;
+    if (len > sizeof block) len = sizeof block;
+    if (off == start)                              // else: rest of the block made last time
+        wow_render(&correction, clip, CLIP_SAMPLES, start / 2, len / 2, block);
+    *n = start + len - off;
+    return (const uint8_t *)block + (off - start);
+}
+
 // Send as much of the request as the TLS layer will take now. Each write stays
 // below MBEDTLS_SSL_OUT_CONTENT_LEN: the SDK's altcp_tls cannot do partial writes.
 static void http_pump(http_t *h) {
     while (h->cur < h->nseg) {
         u16_t room = altcp_sndbuf(h->pcb);
         size_t n = h->seg_len[h->cur] - h->off;
-        if (n > 1024) n = 1024;
+        if (n > WRITE_MAX) n = WRITE_MAX;
+        if (room == 0) break;
+        const uint8_t *data = h->seg[h->cur]
+            ? h->seg[h->cur] + h->off
+            : corrected_bytes(h->off, h->seg_len[h->cur], &n);
         if (n > room) n = room;
-        if (n == 0) break;
-        err_t e = altcp_write(h->pcb, h->seg[h->cur] + h->off, (u16_t)n,
-                              TCP_WRITE_FLAG_COPY);
+        err_t e = altcp_write(h->pcb, data, (u16_t)n, TCP_WRITE_FLAG_COPY);
         if (e == ERR_MEM) break;                   // wait for the next sent callback
         if (e != ERR_OK) { http_finish(h, e); return; }
         h->off += n;
@@ -538,13 +570,14 @@ static const char *https_get(const char *url, char *buf, size_t cap, size_t *bod
 static void put_le32(uint8_t *p, uint32_t v) { p[0] = v; p[1] = v >> 8; p[2] = v >> 16; p[3] = v >> 24; }
 static void put_le16(uint8_t *p, uint16_t v) { p[0] = v; p[1] = v >> 8; }
 
-// POST the clip to AudD. Returns true with the response in resp. Asks for the
-// Apple Music match too, for its album artwork.
+// POST the clip to AudD, speed-corrected as set in `correction`. Returns true
+// with the response in resp. Asks for the Apple Music match too, for its album
+// artwork.
 static bool audd_identify(void) {
     static char headers[384], pre[512];
     static const char post[] = "\r\n--" BOUNDARY "--\r\n";
     static uint8_t wav[44];
-    const uint32_t data_bytes = CLIP_SAMPLES * 2;
+    const uint32_t data_bytes = wow_length(&correction, CLIP_SAMPLES) * 2;
 
     memcpy(wav, "RIFF", 4); put_le32(wav + 4, 36 + data_bytes); memcpy(wav + 8, "WAVEfmt ", 8);
     put_le32(wav + 16, 16); put_le16(wav + 20, 1); put_le16(wav + 22, 1);
@@ -575,7 +608,7 @@ static bool audd_identify(void) {
     h->seg[0] = (const uint8_t *)headers; h->seg_len[0] = hdr_len;
     h->seg[1] = (const uint8_t *)pre;     h->seg_len[1] = pre_len;
     h->seg[2] = wav;                      h->seg_len[2] = sizeof wav;
-    h->seg[3] = (const uint8_t *)clip;    h->seg_len[3] = data_bytes;  // RP2350 is little-endian
+    h->seg[3] = NULL;                     h->seg_len[3] = data_bytes;  // corrected clip (RP2350 is little-endian)
     h->seg[4] = (const uint8_t *)post;    h->seg_len[4] = sizeof post - 1;
     h->nseg = 5;
 
@@ -710,27 +743,48 @@ static void clear_cover(void) {
     last_title[0] = last_artist[0] = '\0';
 }
 
+// Upload the clip with one speed correction after another until AudD knows it.
+// Returns the JSON of the match, or NULL: no match, or an error (which stops the
+// search, so a used-up quota or lost network is not retried).
+static const char *find_match(void) {
+    const int tries = count_of(SPEED_TRIES_PCT) * count_of(PHASE_TRIES_DEG);
+    int attempt = 0;
+    for (size_t s = 0; s < count_of(SPEED_TRIES_PCT); ++s) {
+        for (size_t p = 0; p < count_of(PHASE_TRIES_DEG); ++p) {
+            correction = (wow_t){SPEED_TRIES_PCT[s], WOBBLE_PCT, PHASE_TRIES_DEG[p], TURN_SAMPLES};
+            printf("Try %d/%d (speed %+.1f%%, phase %.0f): ", ++attempt, tries,
+                   (double)SPEED_TRIES_PCT[s], (double)PHASE_TRIES_DEG[p]);
+            if (!audd_identify())
+                return NULL;
+
+            const char *body = strstr(resp, "\r\n\r\n");
+            body = body ? body + 4 : resp;
+            if (!strstr(body, "\"status\":\"success\"")) {
+                char msg[160] = "";
+                json_str(body, "error_message", msg, sizeof msg);
+                printf("AudD error: %s\n", msg[0] ? msg : body);
+                return NULL;
+            }
+            if (!strstr(body, "\"result\":null"))
+                return body;
+        }
+    }
+    printf("No match after %d tries. Press again to record a new clip.\n", tries);
+    return NULL;
+}
+
 // One identification: record, upload, print, and fetch the cover on a new song.
 static void identify_steps(void) {
-    record_clip();
+    if (!record_clip()) {
+        printf("No music heard: nothing uploaded.\n");
+        return;
+    }
     anim_mode = ANIM_IDENTIFY;
     if (!wifi_up() && !wifi_connect())
         return;
-    if (!audd_identify())
+    const char *body = find_match();
+    if (!body)
         return;
-
-    const char *body = strstr(resp, "\r\n\r\n");
-    body = body ? body + 4 : resp;
-    if (!strstr(body, "\"status\":\"success\"")) {
-        char msg[160] = "";
-        json_str(body, "error_message", msg, sizeof msg);
-        printf("AudD error: %s\n", msg[0] ? msg : body);
-        return;
-    }
-    if (strstr(body, "\"result\":null")) {
-        printf("No match.\n");
-        return;
-    }
     char title[128] = "", artist[128] = "", album[128] = "", link[96] = "";
     json_str(body, "title", title, sizeof title);
     json_str(body, "artist", artist, sizeof artist);
